@@ -2211,16 +2211,25 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
           return;
         }
         updateSyncBadge("Đang tìm gia phả...");
-        const { data: row, error: lookupError } = await supabaseClient
-          .from("families")
-          .select("id, code, owner_id, name, origin, preface, members, updated_at")
-          .eq("code", code)
-          .maybeSingle();
+        // Khách không đọc trực tiếp bảng families vì truy vấn đó có thể bị RLS chặn.
+        // RPC chỉ trả về gia phả khớp với mã được nhập.
+        const { data: publicRows, error: lookupError } = await supabaseClient
+          .rpc("get_public_family_by_code", { p_code: code });
+
         if (lookupError) {
           updateSyncBadge("Không tải được gia phả");
-          alert("Không thể xem gia phả ở chế độ khách. Có thể chính sách đọc công khai (RLS) của bảng families chưa được bật: " + lookupError.message);
+          console.error("Guest family lookup RPC error:", lookupError);
+          alert(
+            "Không thể xem gia phả ở chế độ khách.\n\n" +
+            "Hãy kiểm tra hàm get_public_family_by_code(TEXT) đã được tạo trên Supabase " +
+            "và đã cấp quyền EXECUTE cho vai trò anon chưa.\n\nChi tiết: " +
+            (lookupError.message || lookupError)
+          );
           return;
         }
+
+        // RETURNS TABLE thường trả về mảng; hỗ trợ cả trường hợp trả về object.
+        const row = Array.isArray(publicRows) ? publicRows[0] : publicRows;
         if (!row) {
           updateSyncBadge("Không tìm thấy mã gia phả");
           alert("Không tìm thấy gia phả có mã “" + code + "”. Vui lòng kiểm tra lại mã.");
