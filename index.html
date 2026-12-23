@@ -802,9 +802,12 @@
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
+      color: var(--text-main);
       background: var(--bg-subtle);
       border: 1px solid var(--border);
+      cursor: pointer;
     }
+    .badge:hover { border-color: var(--primary); color: var(--primary); }
 
     .hidden { display: none !important; }
 
@@ -1012,7 +1015,7 @@
 
       <div class="tree-canvas-wrap" id="treeCanvasWrap">
         <div class="tree-header-banner">
-          <div class="badge" id="familyCodeBadge">Mã: GP-2026</div>
+          <button type="button" class="badge" id="familyCodeBadge" onclick="openFamilyModal('join')" title="Nhấp để nhập mã và xem cây gia phả">Mã: GP-2026</button>
           <div>
             <h2 id="familyTitle" class="editable-header-item" onclick="handleHeaderItemClick('name')">Dòng Họ Nguyễn Đại Tộc</h2>
           </div>
@@ -2197,12 +2200,59 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
 
     async function handleJoinFamily(e) {
       e.preventDefault();
-      if (!currentUser || !supabaseClient) {
-        alert("Vui lòng đăng nhập trước khi tham gia gia phả.");
-        return;
-      }
       const code = document.getElementById("joinCodeInput").value.trim().toUpperCase();
       if (!code) return;
+
+      // Khách tham quan được phép tra cứu cây theo mã, nhưng chỉ tải dữ liệu
+      // để xem; không tạo membership và không cấp quyền chỉnh sửa.
+      if (!currentUser) {
+        if (!supabaseClient) {
+          alert("Chưa kết nối được máy chủ. Vui lòng kiểm tra kết nối mạng rồi thử lại.");
+          return;
+        }
+        updateSyncBadge("Đang tìm gia phả...");
+        const { data: row, error: lookupError } = await supabaseClient
+          .from("families")
+          .select("id, code, owner_id, name, origin, preface, members, updated_at")
+          .eq("code", code)
+          .maybeSingle();
+        if (lookupError) {
+          updateSyncBadge("Không tải được gia phả");
+          alert("Không thể xem gia phả ở chế độ khách. Có thể chính sách đọc công khai (RLS) của bảng families chưa được bật: " + lookupError.message);
+          return;
+        }
+        if (!row) {
+          updateSyncBadge("Không tìm thấy mã gia phả");
+          alert("Không tìm thấy gia phả có mã “" + code + "”. Vui lòng kiểm tra lại mã.");
+          return;
+        }
+        const payload = row.members && !Array.isArray(row.members) && typeof row.members === "object"
+          ? row.members : { members: row.members || [] };
+        appState.families[code] = {
+          id: row.id,
+          code: row.code,
+          name: row.name || "Dòng Họ Chưa Đặt Tên",
+          origin: row.origin || "",
+          preface: row.preface || DEFAULT_PREFACE,
+          ownerId: row.owner_id || null,
+          ownerEmail: "",
+          accessRole: "viewer",
+          editorIds: [],
+          members: normalizeFamilyData(payload.members || [])
+        };
+        appState.activeFamilyCode = code;
+        appState.collapsedIds = [];
+        saveState(false);
+        closeModal("familyModal");
+        renderAll();
+        updateSyncBadge("Đang xem gia phả với tư cách khách");
+        return;
+      }
+
+      if (!supabaseClient) {
+        alert("Chưa kết nối được máy chủ. Vui lòng thử lại sau.");
+        return;
+      }
       updateSyncBadge("Đang kiểm tra mã gia phả...");
       const { error } = await supabaseClient.rpc("join_family_by_code", { p_code: code });
       if (error) {
