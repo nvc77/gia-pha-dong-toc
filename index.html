@@ -263,6 +263,17 @@
       align-items: center;
     }
 
+    .empty-family-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      min-height: 220px;
+      padding: 28px 16px;
+      text-align: center;
+    }
+
     .tree-canvas-wrap {
       background: var(--bg-card);
       border: 1px solid var(--border);
@@ -1015,12 +1026,12 @@
 
       <div class="tree-canvas-wrap" id="treeCanvasWrap">
         <div class="tree-header-banner">
-          <button type="button" class="badge" id="familyCodeBadge" onclick="openFamilyModal('join')" title="Nhấp để nhập mã và xem cây gia phả">Mã: GP-2026</button>
+          <button type="button" class="badge" id="familyCodeBadge" onclick="openFamilyModal('join')" title="Nhấp để nhập mã và xem cây gia phả">Chưa có mã gia phả</button>
           <div>
-            <h2 id="familyTitle" class="editable-header-item" onclick="handleHeaderItemClick('name')">Dòng Họ Nguyễn Đại Tộc</h2>
+            <h2 id="familyTitle" class="editable-header-item" onclick="handleHeaderItemClick('name')">Chưa có cây gia phả</h2>
           </div>
           <div>
-            <span class="muted editable-header-item" id="familyOrigin" onclick="handleHeaderItemClick('origin')">Quê quán: Lê Xá, Đào Viên, Quế Võ, Bắc Ninh, Việt Nam</span>
+            <span class="muted editable-header-item" id="familyOrigin" onclick="handleHeaderItemClick('origin')">Đăng nhập để tạo cây gia phả mới hoặc nhập mã để xem cây được chia sẻ.</span>
           </div>
 
           <div class="inline-header-editor hidden" id="inlineHeaderEditor">
@@ -1265,81 +1276,17 @@ let realtimeReloadTimer = null;
     const STORAGE_KEY = "GIA_PHA_DONG_TOC";
     const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("gia_pha_dong_toc_sync") : null;
 
+
     function createDefaultState() {
       return {
-        activeFamilyCode: "GP-2026",
+        activeFamilyCode: null,
         theme: "classic",
         lineStyle: "solid",
         zoom: 1,
         viewMode: "tree",
         collapsedIds: [],
         syncEndpoint: "",
-        families: {
-          "GP-2026": {
-            code: "GP-2026",
-            name: "Dòng Họ Nguyễn Đại Tộc",
-            origin: "Lê xá, Đào Viên, Quế Võ, Bắc Ninh, Việt Nam",
-            preface: DEFAULT_PREFACE,
-            ownerEmail: "",
-            ownerId: null,
-            editorIds: [],
-            members: [
-              {
-                id: "m_1",
-                name: "Nguyễn Văn A",
-                gender: "male",
-                birthYear: "1920",
-                deathYear: "1995",
-                role: "Thủy Tổ",
-                bio: "",
-                parentId: null,
-                otherParentId: null,
-                spouses: [
-                  { id: "sp_1", name: "Lê Thị B", title: "Vợ cả", birthYear: "1924", deathYear: "2001", note: "" },
-                  { id: "sp_2", name: "Trần Thị C", title: "Vợ kế", birthYear: "1930", deathYear: "2010", note: "" }
-                ]
-              },
-              {
-                id: "m_2",
-                name: "Nguyễn Văn Minh",
-                gender: "male",
-                birthYear: "1948",
-                deathYear: "",
-                role: "Trưởng nam",
-                bio: "",
-                parentId: "m_1",
-                otherParentId: "sp_1",
-                spouses: []
-              },
-              {
-                id: "m_3",
-                name: "Nguyễn Thị Lan",
-                gender: "female",
-                birthYear: "1952",
-                deathYear: "",
-                role: "Ái nữ",
-                bio: "",
-                parentId: "m_1",
-                otherParentId: "sp_1",
-                spouses: [
-                  { id: "sp_3", name: "Phạm Quốc Đạt", title: "Chồng / Phu quân", birthYear: "1950", deathYear: "", note: "" }
-                ]
-              },
-              {
-                id: "m_4",
-                name: "Nguyễn Đức Hùng",
-                gender: "male",
-                birthYear: "1956",
-                deathYear: "",
-                role: "Con bà kế",
-                bio: "",
-                parentId: "m_1",
-                otherParentId: "sp_2",
-                spouses: []
-              }
-            ]
-          }
-        }
+        families: {}
       };
     }
 
@@ -1394,14 +1341,22 @@ let realtimeReloadTimer = null;
       return list.map(normalizeMember);
     }
 
+
     function normalizeAppState(raw) {
       const base = createDefaultState();
       const merged = { ...base, ...(raw || {}) };
       merged.collapsedIds = Array.isArray(raw?.collapsedIds) ? raw.collapsedIds : [];
-      merged.families = { ...(raw?.families || {}) };
-      if (!Object.keys(merged.families).length) merged.families = base.families;
-      Object.keys(merged.families).forEach((code) => {
-        const fam = merged.families[code];
+      const sourceFamilies = raw?.families && typeof raw.families === "object" ? raw.families : {};
+      merged.families = {};
+
+      Object.keys(sourceFamilies).forEach((code) => {
+        const fam = sourceFamilies[code] || {};
+        const members = normalizeFamilyData(fam.members || []);
+        const isOldDemoTree =
+          String(fam.code || code).toUpperCase() === "GP-2026" &&
+          !fam.ownerId;
+        if (isOldDemoTree || fam.isEmptyPlaceholder === true) return;
+
         merged.families[code] = {
           id: fam.id || null,
           code: fam.code || code,
@@ -1412,18 +1367,29 @@ let realtimeReloadTimer = null;
           ownerEmail: fam.ownerEmail || "",
           ownerId: fam.ownerId || null,
           editorIds: Array.isArray(fam.editorIds) ? fam.editorIds : (Array.isArray(fam.editorCodes) ? fam.editorCodes : []),
-          isEmptyPlaceholder: fam.isEmptyPlaceholder === true,
-          members: normalizeFamilyData(fam.members || [])
+          members
         };
       });
+
       if (!merged.families[merged.activeFamilyCode]) {
-        merged.activeFamilyCode = Object.keys(merged.families)[0];
+        merged.activeFamilyCode = Object.keys(merged.families)[0] || null;
       }
       return merged;
     }
 
     function getActiveFamily() {
-      return appState.families[appState.activeFamilyCode];
+      return appState.families?.[appState.activeFamilyCode] || {
+        code: "",
+        name: "Chưa có cây gia phả",
+        origin: "",
+        preface: "",
+        ownerEmail: "",
+        ownerId: null,
+        accessRole: null,
+        editorIds: [],
+        isEmptyPlaceholder: true,
+        members: []
+      };
     }
 
     function canEditFamily() {
@@ -1969,25 +1935,11 @@ function startFamilyRealtime() {
               updateSyncBadge("Cloud trống - đã giữ dữ liệu trên thiết bị");
             }
           } else {
-            const emptyCode = "GP-EMPTY-" + Date.now().toString(36).toUpperCase();
-            appState.families = {
-              [emptyCode]: {
-                code: emptyCode,
-                name: "Chưa có gia phả",
-                origin: "",
-                preface: DEFAULT_PREFACE,
-                ownerEmail: currentUser.email || "",
-                ownerId: currentUser.id,
-                accessRole: "owner",
-                editorIds: [],
-                isEmptyPlaceholder: true,
-                members: []
-              }
-            };
-            appState.activeFamilyCode = emptyCode;
+            appState.families = {};
+            appState.activeFamilyCode = null;
             appState.collapsedIds = [];
             localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-            updateSyncBadge("Cloud chưa có gia phả");
+            updateSyncBadge("Tài khoản chưa có gia phả - hãy tạo cây mới");
           }
         }
         return true;
@@ -2086,6 +2038,10 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       }
       currentUser = null;
       sessionStorage.removeItem("GP_CURRENT_USER");
+      appState.families = {};
+      appState.activeFamilyCode = null;
+      appState.collapsedIds = [];
+      saveState(false);
       closeModal("authModal");
       renderAll();
       updateSyncBadge("Đang ở chế độ khách");
@@ -2104,6 +2060,10 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
 
       currentUser = null;
       sessionStorage.removeItem("GP_CURRENT_USER");
+      appState.families = {};
+      appState.activeFamilyCode = null;
+      appState.collapsedIds = [];
+      saveState(false);
       renderAll();
       updateSyncBadge("Đã đăng xuất");
     }
@@ -2115,12 +2075,22 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       const fam = getActiveFamily();
 
       if (mode === "create") {
+        if (!currentUser) {
+          closeModal("familyModal");
+          openAuthModal("login");
+          alert("Bạn cần đăng nhập tài khoản trước khi tạo cây gia phả mới.");
+          return;
+        }
         document.getElementById("familyModalTitle").textContent = "Tạo Cây Gia Phả Mới";
         document.getElementById("createFamilyForm").classList.remove("hidden");
       } else if (mode === "join") {
         document.getElementById("familyModalTitle").textContent = "Tham Gia Cây Gia Phả";
         document.getElementById("joinFamilyForm").classList.remove("hidden");
       } else {
+        if (fam.isEmptyPlaceholder) {
+          alert("Bạn chưa có cây gia phả để chia sẻ. Hãy đăng nhập và tạo cây mới trước.");
+          return;
+        }
         document.getElementById("familyModalTitle").textContent = "Chia Sẻ & Phân Quyền";
         document.getElementById("shareFamilyBox").classList.remove("hidden");
         document.getElementById("shareCodeDisplay").value = fam.code;
@@ -2331,24 +2301,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
 
         delete appState.families[fam.code];
         const remainingCodes = Object.keys(appState.families);
-        if (remainingCodes.length) {
-          appState.activeFamilyCode = remainingCodes[0];
-        } else {
-          const emptyCode = "GP-EMPTY-" + Date.now().toString(36).toUpperCase();
-          appState.families[emptyCode] = {
-            code: emptyCode,
-            name: "Chưa có gia phả",
-            origin: "",
-            preface: DEFAULT_PREFACE,
-            ownerEmail: currentUser.email || "",
-            ownerId: currentUser.id,
-            accessRole: "owner",
-            editorIds: [],
-            isEmptyPlaceholder: true,
-            members: []
-          };
-          appState.activeFamilyCode = emptyCode;
-        }
+        appState.activeFamilyCode = remainingCodes[0] || null;
 
         appState.collapsedIds = [];
         isEditingPrefaceInline = false;
@@ -3147,16 +3100,42 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         : `<p class="muted">Không có thành viên phù hợp.</p>`;
     }
 
+
     function renderCurrentView() {
       const fam = getActiveFamily();
       const editable = canEditFamily();
       const titleEl = document.getElementById("familyTitle");
       const originEl = document.getElementById("familyOrigin");
+      const codeEl = document.getElementById("familyCodeBadge");
+      const prefaceCard = document.getElementById("familyPrefaceCard");
 
-      document.getElementById("familyCodeBadge").textContent = "Mã: " + fam.code;
+      if (fam.isEmptyPlaceholder) {
+        codeEl.textContent = "Chưa có mã gia phả";
+        codeEl.title = "Nhấp để nhập mã gia phả được chia sẻ";
+        titleEl.textContent = "Chưa có cây gia phả";
+        originEl.textContent = currentUser
+          ? "Tài khoản của bạn chưa có cây gia phả. Hãy tạo cây mới để bắt đầu."
+          : "Đăng nhập để tạo cây mới hoặc nhập mã để xem gia phả được chia sẻ.";
+        titleEl.classList.remove("can-edit-hover");
+        originEl.classList.remove("can-edit-hover");
+        document.getElementById("inlineHeaderEditor").classList.add("hidden");
+        document.getElementById("inlinePrefaceEditor").classList.add("hidden");
+        prefaceCard.classList.add("hidden");
+        document.getElementById("familyPreface").textContent = "";
+        document.getElementById("prefaceEditHint").classList.add("hidden");
+        document.getElementById("memberCountLabel").textContent = "Chưa có cây gia phả";
+        document.getElementById("treeRoot").innerHTML = currentUser
+          ? '<div class="empty-family-state"><p class="muted">Tài khoản này chưa tạo cây gia phả nào.</p><button type="button" class="btn btn-primary" onclick="openFamilyModal(\'create\')">+ Tạo cây gia phả mới</button></div>'
+          : '<div class="empty-family-state"><p class="muted">Chưa có cây gia phả đang mở.</p><button type="button" class="btn btn-primary" onclick="openFamilyModal(\'join\')">Nhập mã để xem gia phả</button></div>';
+        document.getElementById("generationListView").innerHTML =
+          '<p class="muted">Chưa có cây gia phả. Hãy đăng nhập để tạo mới hoặc nhập mã chia sẻ để xem.</p>';
+        return;
+      }
+
+      codeEl.textContent = "Mã: " + fam.code;
+      codeEl.title = "Nhấp để nhập mã và xem cây gia phả";
       titleEl.textContent = fam.name;
       originEl.textContent = fam.origin ? "Quê quán: " + fam.origin : "Quê quán: (Bấm để thêm quê quán)";
-
       titleEl.classList.toggle("can-edit-hover", editable && !isEditingHeaderInline);
       originEl.classList.toggle("can-edit-hover", editable && !isEditingHeaderInline);
 
@@ -3165,7 +3144,6 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       }
 
       const showPreface = document.getElementById("optShowPreface").checked;
-      const prefaceCard = document.getElementById("familyPrefaceCard");
       const prefaceTextEl = document.getElementById("familyPreface");
       const hintEl = document.getElementById("prefaceEditHint");
       const prefaceContent = (fam.preface || "").trim();
@@ -3182,7 +3160,6 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       }
 
       document.getElementById("memberCountLabel").textContent = `Tổng: ${fam.members.length} thành viên`;
-
       if (appState.viewMode === "list") renderGenerationList();
       else renderTree();
     }
@@ -3223,6 +3200,10 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
 
     function exportJSON() {
       const fam = getActiveFamily();
+      if (fam.isEmptyPlaceholder) {
+        alert("Chưa có cây gia phả để xuất dữ liệu.");
+        return;
+      }
       const payload = {
         version: 2,
         exportedAt: new Date().toISOString(),
@@ -3282,7 +3263,9 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       document.getElementById(id).classList.remove("open");
     }
 
+
     function renderSessionBar() {
+      const fam = getActiveFamily();
       const editable = canEditFamily();
       const sessionEl = document.getElementById("sessionInfo");
       const codeEl = document.getElementById("currentUserCode");
@@ -3290,8 +3273,9 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       const noticeEl = document.getElementById("permissionNotice");
 
       if (currentUser) {
-        const fam = getActiveFamily();
-        const roleLabel = isFamilyOwner(fam) ? "Chủ sở hữu" : (fam.accessRole === "editor" ? "Biên tập viên" : "Chỉ xem");
+        const roleLabel = fam.isEmptyPlaceholder
+          ? "Chưa có gia phả"
+          : (isFamilyOwner(fam) ? "Chủ sở hữu" : (fam.accessRole === "editor" ? "Biên tập viên" : "Chỉ xem"));
         sessionEl.textContent = `Tài khoản: ${currentUser.name} (${roleLabel})`;
         codeEl.textContent = `Mã: ${currentUser.id}`;
         logoutBtn.classList.remove("hidden");
@@ -3301,14 +3285,20 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         logoutBtn.classList.add("hidden");
       }
 
-      const fam = getActiveFamily();
+      if (fam.isEmptyPlaceholder) {
+        noticeEl.innerHTML = currentUser
+          ? 'Bạn đã đăng nhập nhưng <strong>chưa có cây gia phả</strong>. Hãy chọn “Tạo cây mới” để bắt đầu.'
+          : 'Bạn đang ở chế độ <strong>khách tham quan</strong>. Nhập mã chia sẻ để xem cây gia phả; đăng nhập nếu muốn tạo cây mới.';
+        return;
+      }
+
       noticeEl.innerHTML = editable
         ? (isFamilyOwner(fam)
           ? 'Bạn là <strong>chủ sở hữu</strong>, có toàn quyền quản lý gia phả và phân quyền thành viên.'
           : 'Bạn là <strong>biên tập viên</strong>, có quyền thêm/sửa/xóa thành viên và cập nhật thông tin gia phả.')
         : (currentUser
           ? 'Bạn đang ở chế độ <strong>chỉ xem</strong>. Chủ sở hữu có thể duyệt nâng quyền biên tập.'
-          : 'Chế độ <strong>khách tham quan</strong> (chỉ xem). Hãy đăng nhập và tham gia gia phả để được cấp quyền xem.');
+          : 'Chế độ <strong>khách tham quan</strong> (chỉ xem).');
     }
 
     function renderAll() {
