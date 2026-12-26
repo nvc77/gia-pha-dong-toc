@@ -2988,6 +2988,13 @@ function startFamilyRealtime() {
       document.getElementById("generationListView").classList.toggle("hidden", !isList);
     }
 
+    // Nhãn "Con nuôi" suy ra từ nhánh đã chọn (chỉ để hiển thị, không ghi vào dữ liệu).
+    function adoptedBadge(m) {
+      if (!m.parentId || m.otherParentId !== ADOPTED_BRANCH_KEY) return "";
+      if ((m.role || "").normalize("NFC").toLowerCase().includes("con nuôi")) return "";
+      return ` <span class="badge">Con nuôi</span>`;
+    }
+
     function renderTree() {
       const fam = getActiveFamily();
       const members = fam.members.map(normalizeMember);
@@ -3104,7 +3111,7 @@ function startFamilyRealtime() {
         const actionsHtml = toggleBtn || editBtns ? `<div class="card-actions">${toggleBtn}${editBtns}</div>` : "";
 
         card.innerHTML = `
-          <div>${genBadge}${roleBadge}</div>
+          <div>${genBadge}${roleBadge}${showRole ? adoptedBadge(member) : ""}</div>
           <div class="member-name" style="margin-top:4px;">${escapeHtml(member.name)}</div>
           ${yearsHtml}
           ${actionsHtml}
@@ -3265,7 +3272,7 @@ function startFamilyRealtime() {
           return `
             <tr>
               <td><span class="badge">Đời ${gen}</span></td>
-              <td><strong>${escapeHtml(m.name)}</strong> ${role}${yrs}</td>
+              <td><strong>${escapeHtml(m.name)}</strong> ${role}${showRole ? adoptedBadge(m) : ""}${yrs}</td>
               <td>${escapeHtml(branchNote)}</td>
               <td>${spousesHtml}</td>
               <td>${kidsHtml}</td>
