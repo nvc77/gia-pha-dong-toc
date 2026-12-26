@@ -1176,7 +1176,7 @@
         </div>
         <div class="field">
           <label for="newFamilyCode">Mã Gia Phả</label>
-          <input type="text" id="newFamilyCode" placeholder="GP-TRAN-2026" />
+          <input type="text" id="newFamilyCode" placeholder="Để trống để tạo mã ngẫu nhiên (nên dùng)" />
         </div>
         <div class="field">
           <label for="newFounderName">Họ tên Thủy Tổ (Đời 1) *</label>
@@ -1274,6 +1274,9 @@ let realtimeReloadTimer = null;
     const ADOPTED_BRANCH_KEY = "__ADOPTED__";
     const DEFAULT_PREFACE = "Cây có cội mới nảy cành xanh ngọn, nước có nguồn mới bể rộng sông sâu.";
     const STORAGE_KEY = "GIA_PHA_DONG_TOC";
+    const UNKNOWN_BRANCH_KEY = "__UNKNOWN__";
+    const BACKUP_PREFIX = STORAGE_KEY + "_BACKUP_";
+    const MAX_BACKUPS = 3;
     const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("gia_pha_dong_toc_sync") : null;
 
 
@@ -1293,8 +1296,135 @@ let realtimeReloadTimer = null;
     let currentUser = null;
     let appState = loadAppState();
     let draftSpouses = [];
+    let editingSnapshot = "";
     let isEditingPrefaceInline = false;
     let isEditingHeaderInline = false;
+
+    function backupKeys() {
+      return Object.keys(localStorage).filter((k) => k.startsWith(BACKUP_PREFIX)).sort();
+    }
+
+    function pruneBackups(keep) {
+      const keys = backupKeys();
+      keys.slice(0, Math.max(0, keys.length - keep)).forEach((k) => localStorage.removeItem(k));
+    }
+
+    // Không bao giờ làm hỏng luồng tải/lưu khi bộ nhớ đầy.
+    function persistState() {
+      const raw = JSON.stringify(appState);
+      for (const keep of [MAX_BACKUPS, 1, 0]) {
+        try {
+          pruneBackups(keep);
+          localStorage.setItem(STORAGE_KEY, raw);
+          return true;
+        } catch (e) { console.warn("localStorage:", e); }
+      }
+      return false;
+    }
+
+    function writeBackup() {
+      try {
+        const { syncBase, ...snapshot } = appState;
+        if (!Object.keys(snapshot.families || {}).length) return;
+        const latest = backupKeys().pop();
+        if (latest) {
+          const old = JSON.parse(localStorage.getItem(latest));
+          if (stable(old.families) === stable(snapshot.families)) return;
+        }
+        pruneBackups(MAX_BACKUPS - 1);
+        localStorage.setItem(BACKUP_PREFIX + new Date().toISOString().replace(/[:.]/g, "-"), JSON.stringify(snapshot));
+      } catch (e) { console.warn("Không tạo được bản sao lưu:", e); }
+    }
+
+    // ===== ĐỒNG BỘ AN TOÀN (so sánh 3 bên: bản gốc - máy này - Cloud) =====
+    function stable(v) {
+      if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
+      if (v && typeof v === "object") return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}";
+      return JSON.stringify(v) ?? "null";
+    }
+
+    function familyData(fam) {
+      return JSON.parse(JSON.stringify({
+        name: fam.name || "Dòng Họ Chưa Đặt Tên",
+        origin: fam.origin || "",
+        preface: fam.preface || DEFAULT_PREFACE,
+        editorIds: Array.isArray(fam.editorIds) ? fam.editorIds : [],
+        members: normalizeFamilyData(fam.members || [])
+      }));
+    }
+
+    function rowToData(row) {
+      const p = row.members && !Array.isArray(row.members) && typeof row.members === "object"
+        ? row.members : { members: row.members || [] };
+      return familyData({ ...row, editorIds: p.editorIds, members: p.members || [] });
+    }
+
+    function getBase(code) {
+      const b = appState.syncBase?.[code];
+      return b && currentUser && b.userId === currentUser.id ? b : null;
+    }
+
+    function setBase(code, updatedAt, data) {
+      appState.syncBase = appState.syncBase || {};
+      appState.syncBase[code] = { userId: currentUser.id, updatedAt, data };
+    }
+
+    function isDirty(code) {
+      const b = getBase(code);
+      const fam = appState.families?.[code];
+      return !!(b && fam && (fam.accessRole === "owner" || fam.accessRole === "editor") &&
+        stable(familyData(fam)) !== stable(b.data));
+    }
+
+    function mergeData(base, local, remote) {
+      const same = (a, b) => stable(a) === stable(b);
+      const conflicts = [];
+      const pick = (b, l, r, label) => {
+        if (same(l, r) || same(r, b)) return l;
+        if (same(l, b)) return r;
+        conflicts.push(label);
+        return l === undefined ? r : l; // sửa được ưu tiên hơn xóa
+      };
+      const out = {};
+      ["name", "origin", "preface", "editorIds"].forEach((k) => {
+        out[k] = pick(base[k], local[k], remote[k], "Thông tin dòng họ");
+      });
+      const index = (d) => new Map(d.members.map((m) => [m.id, m]));
+      const b = index(base), l = index(local), r = index(remote);
+      out.members = [...new Set([...r.keys(), ...l.keys()])]
+        .map((id) => pick(b.get(id), l.get(id), r.get(id), (l.get(id) || r.get(id))?.name))
+        .filter(Boolean);
+      // Hai người đổi cha/mẹ chéo nhau có thể tạo vòng lặp: cắt vòng để không ai bị ẩn.
+      const byId = index(out);
+      out.members.forEach((m) => {
+        const seen = new Set();
+        let cur = m.parentId;
+        while (cur && byId.has(cur) && !seen.has(cur)) {
+          if (cur === m.id) { m.parentId = null; m.otherParentId = null; conflicts.push(m.name); break; }
+          seen.add(cur);
+          cur = byId.get(cur).parentId;
+        }
+      });
+      return { data: out, conflicts: [...new Set(conflicts)] };
+    }
+
+    function reportConflicts(names) {
+      if (names.length) alert("Có người khác sửa cùng lúc: " + names.join(", ") +
+        ".\nApp đã giữ bản sửa trên máy này cho các mục đó. Vui lòng kiểm tra lại.");
+    }
+
+    // Tải và lưu Cloud chạy lần lượt, không chen ngang nhau.
+    let syncQueue = Promise.resolve();
+    function runSync(task) {
+      const result = syncQueue.then(task);
+      syncQueue = result.catch(() => {});
+      return result;
+    }
+
+    function scheduleCloudSave() {
+      clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = setTimeout(flushCloudSave, 650);
+    }
 
     function loadAppState() {
       try {
@@ -1302,7 +1432,7 @@ let realtimeReloadTimer = null;
         if (raw) return normalizeAppState(JSON.parse(raw));
       } catch (e) {}
       const def = createDefaultState();
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(def));
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(def)); } catch (e) {}
       return def;
     }
 
@@ -1406,11 +1536,10 @@ let realtimeReloadTimer = null;
     }
 
     function saveState(broadcast = true) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-      if (currentUser && supabaseClient && !isLoadingCloud) {
+      persistState();
+      if (currentUser && supabaseClient) {
         updateSyncBadge("Đang chờ đồng bộ...");
-        clearTimeout(cloudSaveTimer);
-        cloudSaveTimer = setTimeout(flushCloudSave, 650);
+        scheduleCloudSave();
       } else {
         updateSyncBadge("Đã lưu trên thiết bị");
       }
@@ -1426,7 +1555,7 @@ let realtimeReloadTimer = null;
       channel.onmessage = (ev) => {
         if (ev.data?.type === "STATE_UPDATED") {
           appState = normalizeAppState(ev.data.state);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+          persistState();
           isEditingPrefaceInline = false;
           isEditingHeaderInline = false;
           renderAll();
@@ -1826,7 +1955,11 @@ function startFamilyRealtime() {
     });
 }
 
-  async function loadFamiliesFromCloud(options = {}) {
+  function loadFamiliesFromCloud(options = {}) {
+      return runSync(() => loadFamiliesNow(options));
+    }
+
+    async function loadFamiliesNow(options = {}) {
       if (!supabaseClient || !currentUser) return;
       isLoadingCloud = true;
       updateSyncBadge("Đang tải gia phả từ Cloud...");
@@ -1849,12 +1982,8 @@ function startFamilyRealtime() {
         const previousCode = appState.activeFamilyCode;
         const localFamilies = { ...(appState.families || {}) };
         // Keep a recoverable snapshot before any Cloud data is applied locally.
-       if (options.makeBackup !== false) {
-  const backupKey = STORAGE_KEY + "_BACKUP_" +
-    new Date().toISOString().replace(/[:.]/g, "-");
-
-  localStorage.setItem(backupKey, JSON.stringify(appState));
-}
+        if (options.makeBackup !== false) writeBackup();
+        const conflicts = [];
 
         const cloudFamilies = {};
         (Array.isArray(data) ? data : []).forEach((row) => {
@@ -1872,7 +2001,22 @@ function startFamilyRealtime() {
             editorIds: Array.isArray(payload.editorIds) ? payload.editorIds : [],
             members: normalizeFamilyData(payload.members || [])
           };
+          // Giữ lại thay đổi trên máy chưa kịp đẩy lên.
+          const fam = cloudFamilies[row.code];
+          const remote = rowToData(row);
+          const canWrite = fam.accessRole === "owner" || fam.accessRole === "editor";
+          const base = getBase(row.code);
+          const local = localFamilies[row.code];
+          if (base && local && stable(familyData(local)) !== stable(base.data)) {
+            if (canWrite) {
+              const merged = mergeData(base.data, familyData(local), remote);
+              Object.assign(fam, merged.data);
+              conflicts.push(...merged.conflicts);
+            } else writeBackup();
+          }
+          setBase(row.code, row.updated_at, remote);
         });
+        if (Object.keys(localFamilies).some((c) => !cloudFamilies[c] && isDirty(c))) writeBackup();
 
         // Local-to-Cloud migration is deliberately opt-in. Automatically copying
         // every local row missing from Cloud can resurrect a family that an owner
@@ -1896,7 +2040,7 @@ function startFamilyRealtime() {
           appState.families = cloudFamilies;
           appState.activeFamilyCode = cloudFamilies[previousCode] ? previousCode : Object.keys(cloudFamilies)[0];
           appState.collapsedIds = [];
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+          persistState();
           updateSyncBadge("Đã đồng bộ Cloud");
         } else {
           // Cloud trống không có nghĩa là dữ liệu trên thiết bị được phép xóa.
@@ -1910,7 +2054,7 @@ function startFamilyRealtime() {
             appState.families = localFamilies;
             appState.activeFamilyCode = localFamilies[previousCode]
               ? previousCode : Object.keys(localFamilies)[0];
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+            persistState();
 
             const approved = confirm(
               "Tài khoản Supabase mới hiện chưa có gia phả.\n\n" +
@@ -1938,10 +2082,12 @@ function startFamilyRealtime() {
             appState.families = {};
             appState.activeFamilyCode = null;
             appState.collapsedIds = [];
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+            persistState();
             updateSyncBadge("Tài khoản chưa có gia phả - hãy tạo cây mới");
           }
         }
+        if (Object.keys(appState.families).some(isDirty)) scheduleCloudSave();
+        if (conflicts.length) setTimeout(() => reportConflicts(conflicts), 0);
         return true;
       } catch (err) {
         updateSyncBadge("Lỗi tải Cloud");
@@ -1958,76 +2104,90 @@ function startFamilyRealtime() {
 }
     }
 
+    // Chỉ dùng để TẠO MỚI cây trên Cloud (không bao giờ ghi đè cây đã có).
     async function saveFamiliesToCloud(families) {
-      if (!supabaseClient || !currentUser || !Array.isArray(families) || !families.length) return;
-      families = families.filter((fam) => fam && !fam.isEmptyPlaceholder &&
-        (fam.ownerId === currentUser.id || fam.accessRole === "editor" || !fam.ownerId));
-      if (!families.length) return;
-      const rows = families.map((fam) => ({
-        code: fam.code,
-        owner_id: fam.ownerId || currentUser.id,
-        name: fam.name || "Dòng Họ Chưa Đặt Tên",
-        origin: fam.origin || "",
-        preface: fam.preface || DEFAULT_PREFACE,
-        // Keep the existing members column; wrap metadata alongside the member array.
-        members: {
-          members: normalizeFamilyData(fam.members || []),
-          editorIds: Array.isArray(fam.editorIds) ? fam.editorIds : []
-        },
-        updated_at: new Date().toISOString()
-      }));
-
-      // Do not use upsert here: PostgreSQL evaluates the INSERT policy for an
-      // upsert even when the row already exists. A shared editor is allowed to
-      // UPDATE an existing family but is intentionally not allowed to INSERT
-      // a new family (the INSERT policy is owner-only).
-      const codes = rows.map((row) => row.code);
-      const { data: existingRows, error: lookupError } = await supabaseClient
-        .from("families")
-        .select("code")
-        .in("code", codes);
-      if (lookupError) throw lookupError;
-      const existingCodes = new Set((existingRows || []).map((row) => row.code));
-
-      for (const row of rows) {
-        if (existingCodes.has(row.code)) {
-          const { data, error } = await supabaseClient
-            .from("families")
-            .update({
-    name: row.name,
-    origin: row.origin,
-    preface: row.preface,
-    members: row.members,
-    updated_at: row.updated_at
-})
-            .eq("code", row.code)
-            .select("code");
-          if (error) throw error;
-          if (!data || !data.length) {
-            throw new Error("Không có quyền cập nhật gia phả này hoặc dữ liệu không còn tồn tại. Hãy kiểm tra quyền UPDATE trong RLS.");
-          }
-        } else {
-          const { error } = await supabaseClient
-            .from("families")
-            .insert(row);
-          if (error) throw error;
-        }
+      if (!supabaseClient || !currentUser || !Array.isArray(families)) return;
+      for (const fam of families) {
+        if (!fam || fam.isEmptyPlaceholder || (fam.ownerId && fam.ownerId !== currentUser.id)) continue;
+        const data = familyData(fam);
+        const { data: rows, error } = await supabaseClient.from("families").insert({
+          code: fam.code,
+          owner_id: currentUser.id,
+          name: data.name,
+          origin: data.origin,
+          preface: data.preface,
+          members: { members: data.members, editorIds: data.editorIds },
+          updated_at: new Date().toISOString()
+        }).select("updated_at");
+        if (error) throw error;
+        setBase(fam.code, rows?.[0]?.updated_at ?? null, data);
       }
       updateSyncBadge("Đã đồng bộ Cloud");
     }
 
-    async function flushCloudSave() {
-      if (!supabaseClient || !currentUser || isLoadingCloud) return;
-      try {
-        await saveFamiliesToCloud(Object.values(appState.families || {}));
-      } catch (err) {
-       
-updateSyncBadge("Lỗi đồng bộ Cloud");
-        console.error("Supabase save error:", err);
+    // Cập nhật một cây đã thay đổi; nếu Cloud mới hơn thì trộn rồi mới ghi.
+    async function pushFamily(code) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const { data: found, error: readError } = await supabaseClient
+          .from("families").select("name, origin, preface, members, updated_at").eq("code", code);
+        if (readError) throw readError;
+        const row = found?.[0];
+        if (!row) throw new Error("Cây gia phả không còn trên Cloud hoặc bạn đã mất quyền.");
+        const base = getBase(code);
+        const sent = familyData(appState.families[code]);
+        const { data, conflicts } = mergeData(base.data, sent, rowToData(row));
+        let query = supabaseClient.from("families").update({
+          name: data.name,
+          origin: data.origin,
+          preface: data.preface,
+          members: { members: data.members, editorIds: data.editorIds },
+          updated_at: new Date().toISOString()
+        }).eq("code", code);
+        // Chỉ ghi nếu chưa ai thay đổi kể từ lúc vừa đọc.
+        query = row.updated_at ? query.eq("updated_at", row.updated_at) : query.is("updated_at", null);
+        const { data: written, error } = await query.select("updated_at");
+        if (error) throw error;
+        if (!written?.length) continue;
+        const fam = appState.families[code];
+        if (!fam) return;
+        // Người dùng có thể đã sửa tiếp trong lúc đang gửi.
+        Object.assign(fam, mergeData(sent, familyData(fam), data).data);
+        setBase(code, written[0].updated_at, data);
+        persistState();
+        renderAll();
+        reportConflicts(conflicts);
+        return;
       }
+      throw new Error("Không ghi được (kiểm tra quyền UPDATE trong RLS hoặc thử lại sau).");
+    }
+
+    function flushCloudSave() {
+      clearTimeout(cloudSaveTimer);
+      return runSync(async () => {
+        if (!supabaseClient || !currentUser) return;
+        try {
+          for (const code of Object.keys(appState.families || {})) {
+            if (isDirty(code)) await pushFamily(code);
+          }
+          const active = appState.families?.[appState.activeFamilyCode];
+          const unknown = active && active.accessRole !== "viewer" && !getBase(active.code);
+          updateSyncBadge(unknown ? "Chưa đồng bộ - hãy bấm Đồng bộ ngay" : "Đã đồng bộ Cloud");
+          if (Object.keys(appState.families || {}).some(isDirty)) scheduleCloudSave();
+        } catch (err) {
+          updateSyncBadge("Lỗi đồng bộ Cloud");
+          console.error("Supabase save error:", err);
+        }
+      });
+    }
+
+    async function confirmLeave() {
+      await flushCloudSave();
+      return !Object.keys(appState.families || {}).some(isDirty) ||
+        confirm("Còn thay đổi chưa đồng bộ lên Cloud. Vẫn thoát? (nên Xuất JSON trước)");
     }
 
     async function useGuestMode() {
+      if (!(await confirmLeave())) return;
       stopFamilyRealtime();
       if (supabaseClient) {
         const { error } = await supabaseClient.auth.signOut();
@@ -2039,6 +2199,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       currentUser = null;
       sessionStorage.removeItem("GP_CURRENT_USER");
       appState.families = {};
+      appState.syncBase = {};
       appState.activeFamilyCode = null;
       appState.collapsedIds = [];
       saveState(false);
@@ -2048,6 +2209,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
     }
 
     async function logoutUser() {
+      if (!(await confirmLeave())) return;
       stopFamilyRealtime();
 
       if (supabaseClient) {
@@ -2061,6 +2223,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       currentUser = null;
       sessionStorage.removeItem("GP_CURRENT_USER");
       appState.families = {};
+      appState.syncBase = {};
       appState.activeFamilyCode = null;
       appState.collapsedIds = [];
       saveState(false);
@@ -2108,6 +2271,12 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       document.getElementById("familyModal").classList.add("open");
     }
 
+    function generateFamilyCode() {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      const text = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => chars[n % 32]).join("");
+      return "GP-" + text.match(/.{4}/g).join("-");
+    }
+
     async function handleCreateFamily(e) {
       e.preventDefault();
       if (!currentUser) {
@@ -2117,7 +2286,10 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         return;
       }
       const name = document.getElementById("newFamilyName").value.trim();
-      const code = (document.getElementById("newFamilyCode").value.trim() || "GP-" + Date.now().toString().slice(-6)).toUpperCase();
+      const typed = document.getElementById("newFamilyCode").value.trim().toUpperCase();
+      if (typed && typed.length < 16 &&
+          !confirm("Mã ngắn dễ bị đoán, người lạ có thể xem gia phả. Nên để trống để tạo mã ngẫu nhiên.\n\nVẫn dùng mã này?")) return;
+      const code = typed || generateFamilyCode();
       if (!name || !document.getElementById("newFounderName").value.trim()) {
         alert("Vui lòng nhập tên dòng họ và họ tên Thủy Tổ.");
         return;
@@ -2490,6 +2662,11 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         otherSelect.appendChild(opt);
       });
 
+      const unknownOpt = document.createElement("option");
+      unknownOpt.value = UNKNOWN_BRANCH_KEY;
+      unknownOpt.textContent = `Con ruột (chưa rõ ${parent?.gender === "female" ? "cha" : "mẹ"})`;
+      otherSelect.appendChild(unknownOpt);
+
       const adoptedOpt = document.createElement("option");
       adoptedOpt.value = ADOPTED_BRANCH_KEY;
       adoptedOpt.textContent = `Con nuôi (dưới tên ${parent?.name || "cha/mẹ"})`;
@@ -2499,7 +2676,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       if (preferredBranchId && [...otherSelect.options].some((o) => o.value === preferredBranchId)) {
         otherSelect.value = preferredBranchId;
       } else {
-        otherSelect.value = spouses[0]?.id || ADOPTED_BRANCH_KEY;
+        otherSelect.value = preferredBranchId ? UNKNOWN_BRANCH_KEY : (spouses[0]?.id || UNKNOWN_BRANCH_KEY);
       }
     }
 
@@ -2600,7 +2777,8 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       const genderVal = document.getElementById("memberGender").value;
       const cleanedSpouses = draftSpouses
         .slice(0, MAX_SPOUSES)
-        .filter((s) => s.name.trim() || s.birthYear.trim() || s.deathYear.trim())
+        .filter((s) => s.name.trim() || s.birthYear.trim() || s.deathYear.trim() ||
+          fam.members.some((k) => k.parentId === editingId && k.otherParentId === s.id))
         .map((s, idx) => ({
           ...s,
           name: s.name.trim(),
@@ -2611,7 +2789,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         }));
 
       const parentVal = document.getElementById("parentId").value || null;
-      const otherParentVal = parentVal ? (document.getElementById("otherParentId").value || ADOPTED_BRANCH_KEY) : null;
+      const otherParentVal = parentVal ? (document.getElementById("otherParentId").value || UNKNOWN_BRANCH_KEY) : null;
       if (parentVal && !fam.members.some((m) => m.id === parentVal)) {
         alert("Không tìm thấy cha/mẹ đã chọn. Vui lòng chọn lại.");
         return;
@@ -2630,8 +2808,14 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         }
       }
 
+      if (editingId) {
+        const now = fam.members.find((m) => m.id === editingId);
+        if ((!now || stable(normalizeMember(now)) !== editingSnapshot) &&
+            !confirm("Người này vừa được cập nhật ở nơi khác. Vẫn lưu bản bạn đang nhập?")) return;
+      }
+
       const memberObj = {
-        id: editingId || "m_" + Date.now(),
+        id: editingId || "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
         name: document.getElementById("memberName").value.trim(),
         gender: genderVal,
         birthYear: document.getElementById("memberBirthYear").value.trim(),
@@ -2646,6 +2830,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       if (editingId) {
         const idx = fam.members.findIndex((m) => m.id === editingId);
         if (idx !== -1) fam.members[idx] = memberObj;
+        else fam.members.push(memberObj);
       } else {
         fam.members.push(memberObj);
       }
@@ -2664,6 +2849,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
       const m = fam.members.find((item) => item.id === memberId);
       if (!m) return;
       const norm = normalizeMember(m);
+      editingSnapshot = stable(norm);
 
       document.getElementById("formHeading").textContent = "Chỉnh Sửa Thành Viên";
       document.getElementById("memberId").value = norm.id;
@@ -2676,7 +2862,7 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
 
       renderParentSelect(norm.id);
       document.getElementById("parentId").value = norm.parentId || "";
-      updateOtherParentOptions(norm.otherParentId || "");
+      updateOtherParentOptions(norm.otherParentId || UNKNOWN_BRANCH_KEY);
 
       draftSpouses = norm.spouses.map((s) => ({ ...s }));
       renderSpousesUI();
@@ -2883,7 +3069,8 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
         const allKids = childrenByParent.get(member.id) || [];
         const hasKids = allKids.length > 0;
         const isCollapsed = hasKids && collapsedSet.has(member.id);
-        const spouses = showSpouses && Array.isArray(member.spouses) ? member.spouses : [];
+        const allSpouses = Array.isArray(member.spouses) ? member.spouses : [];
+        const spouses = showSpouses ? allSpouses : [];
         const isFemaleMember = member.gender === "female";
 
         const coupleRow = document.createElement("div");
@@ -2950,24 +3137,31 @@ updateSyncBadge("Lỗi đồng bộ Cloud");
             cols.className = "branch-columns";
 
             const wifeBuckets = new Map();
-            spouses.forEach((sp) => wifeBuckets.set(sp.id, []));
+            allSpouses.forEach((sp) => wifeBuckets.set(sp.id, []));
             const adoptedKids = [];
+            const unknownKids = [];
 
             allKids.forEach((kid) => {
-              if (kid.otherParentId && wifeBuckets.has(kid.otherParentId)) {
+              if (kid.otherParentId === ADOPTED_BRANCH_KEY) {
+                adoptedKids.push(kid);
+              } else if (wifeBuckets.has(kid.otherParentId)) {
                 wifeBuckets.get(kid.otherParentId).push(kid);
               } else {
-                adoptedKids.push(kid);
+                unknownKids.push(kid);
               }
             });
 
-            spouses.forEach((sp, idx) => {
+            allSpouses.forEach((sp, idx) => {
               const wKids = wifeBuckets.get(sp.id) || [];
               if (wKids.length > 0) {
                 const label = getDisplaySpouseTitle(member.gender, sp, idx);
                 cols.appendChild(buildBranchGroup(wKids, `Con ${label} (${sp.name || "Chưa rõ"})`));
               }
             });
+
+            if (unknownKids.length > 0) {
+              cols.appendChild(buildBranchGroup(unknownKids, `Con (chưa rõ ${isFemaleMember ? "cha" : "mẹ"})`));
+            }
 
             if (adoptedKids.length > 0) {
               cols.appendChild(buildBranchGroup(adoptedKids, `Con nuôi (${member.name})`));
